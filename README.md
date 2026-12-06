@@ -77,3 +77,53 @@ npm run dev
 - 各模块的校验和状态流转位于对应的服务文件中。
 - 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
+
+## 展品调换（批量调换核对单）
+
+展览活动在通用「展品数量」之外，新增**逐件展品清单**与**批量展品调换**能力，
+实现位于 `backend/app/services/exhibit_swap.py` 与 `backend/app/routers/exhibit_swap.py`，
+前端入口为展览策划页内嵌的 `frontend/src/views/exhibit/ExhibitSwapPanel.vue`
+（独立路由 `/exhibit-swap`）与保险登记页内嵌的
+`frontend/src/views/insurance/InsuranceSwapPanel.vue`。
+
+核心业务规则：
+
+- 策展人多选被换出展品、为每件指定替补实物，**一次提交整组**，生成一张
+  「展品调换核对单」（单号 `THD-YYYYMMDD-####`），单内按册保留明细与办理记录。
+- 每条明细逐条核对：被换出/替补各自的保单、实际展位、原入展事实、实物去向与暂存保管人。
+- **已实际布展的实物保留原入展事实**；只有完成「撤展交接」（登记接收人与去向）后，
+  替补才能占用同一展位。
+- 替补必须使用**其本人古籍编号名下、已确认且覆盖余下展期**（调换日 → 展览结束日）的保单；
+  原展品保单随原册，**不能直接挪给替补册**。保险工作台按核对单为替补册登记
+  「余下展期覆盖」（写入 `insurance` 模块并关联调换单号/明细，幂等不重复）。
+- 批量单**分册办理**：乙→丁因展位冲突受阻不影响丙→戊独立办结；
+  重复提交同一整组或调用恢复接口幂等返回原单，**不重复产生调换单**；
+  取消整单只终止本单未办结明细，已办结果保留，未选展品（如甲本）不受影响。
+- 替补实物状态机：`候选在册 / 已送达领取处 → 已接收暂存（登记保管人）→ 已布展`；
+  **暂存签收不等于布展**。
+
+种子场景（展览 id=1，2026-10-01 ~ 2027-01-31）：清单含甲（BK-0001，已布展 A-01）、
+乙（BK-0002，已布展 A-02 未撤展，保单 POL-2026-YI-02）、丙（BK-0003，已选待布展 A-03）、
+丁（BK-0005，已送达领取处，自有保单 POL-2026-DING-05 已生效并覆盖至 2027-02-28）、
+戊（BK-0006，已送达领取处，保单 POL-2026-WU-06 覆盖至 2027-01-31）。
+
+主要接口（均返回 JSON，业务失败为 HTTP 200 + `{ok:false,message}`）：
+
+| 方法与路径 | 作用 |
+| --- | --- |
+| `GET /api/exhibit/{id}/items` | 逐件展品清单、计数与当前实物口径 |
+| `POST /api/exhibit/{id}/items` | 补录在展展品/替补实物 |
+| `POST /api/exhibit/{id}/swap-orders` | 整组提交生成核对单；body `{selections:[{被换出,替补}|{outgoing_item_id,replacement_item_id}]}`，同组重复提交幂等返回原单 |
+| `GET /api/exhibit/swap-orders[?exhibition_id=]` / `GET /api/exhibit/swap-orders/{ref}` | 核对单列表/完整逐条核对视图 |
+| `POST /api/exhibit/swap-orders/{id}/resume` | 恢复原请求（不重复建单） |
+| `POST /api/exhibit/swap-orders/{id}/cancel` | 取消整单（仅本单未办结明细） |
+| `POST /api/exhibit/swap-orders/{id}/lines/{no}/actions` | 明细动作：`接收暂存`、`撤展交接`、`替补布展`、`核对保单`、`办理保险覆盖`、`取消明细` |
+| `.../lines/{no}/receive`、`/withdraw`、`/install`、`/cover` | 上述动作的语义化快捷路径 |
+| `GET /api/insurance/swap-checklist` | 保险工作台视角的替补册保单与余下展期核对 |
+| `POST /api/insurance/swap-cover` | 按核对单为一条替补明细登记余下展期覆盖（幂等） |
+| `POST /api/insurance/swap-cover-all` | 批量办理所有保单通过且未覆盖的明细 |
+| `/api/exhibit-swap/orders...`、`/api/exhibit_swap/orders...`、`POST /api/exhibit/{id}/swap` | 兼容性别名路径 |
+
+回归测试：`cd backend && .venv/bin/python -m pytest tests -q`
+（含 `tests/test_exhibit_swap.py` 的题目全场景与 28 项全量测试）；
+前端类型检查与构建：`cd frontend && npm run build`。
